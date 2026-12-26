@@ -1,59 +1,54 @@
-# Gemini 对话框导航器
+# Gemini 对话框导航器 (Gemini Dialog Box)
 
-> 🌐 [English Documentation](./README_en.md) | 简体中文
+[English](./README_en.md) | **简体中文**
 
-利用AI打造的轻量级用户对话框，适用于Gemini网页端。祝有一个美好的一天！
+一个为 **Gemini 网页端**（`https://gemini.google.com`）打造的极简高质感悬浮导航插件，支持对话目录快速跳转、按需筛选、一键复制/回填、**强力锁定页面防自动滚动**以及**置顶关键对话锚点**。兼容 **Chrome / Edge 本地加载扩展**（原生运行于 `MAIN` 世界，零 `TrustedHTML` 报错）与 **Tampermonkey / Violentmonkey 油猴脚本**。
 
 ## 核心功能
 
-* 📑 **自动生成提问目录**：实时索引当前会话中你发送过的所有对话框（`<user-query>`），生成清晰的侧边目录列表。
-* 🎯 **一键平滑跳转**：点击目录中的任意历史提问，页面平滑滚动定位到该对话框并伴随醒目的脉冲边框高亮。
-* ⌨️ **快捷键上下切换**：按 `Alt + ↑`（或 `Alt + K`）快速切回上一条提问，按 `Alt + ↓`（或 `Alt + J`）切到下一条提问。
-* 🔍 **实时关键词搜索**：在长达数十轮的对话中快速筛选特定的历史提问。
-* 📋 **快捷复制与填入**：鼠标悬停在任意提问上，可一键复制内容，或直接塞回底部输入框再次编辑重发。
-* 🌓 **自适应与自由拖拽**：自动跟随系统/Gemini的明暗主题、支持收起为迷你悬浮胶囊球，并可拖拽改变位置。
+* **锁定页面位置**：原生 `scrollTop` / `scrollTo` / `scrollIntoView` 源头拦截 + 逐帧回弹 + 后台标签页切回校正，阻止追问或流式输出时页面自动滚到底部，同时保留手动滚轮微调。
+* **置顶对话锚点**：将重要的总体回答或关键提问一键置顶在列表顶部，按对话 URL 自动保存。
+* **极简磨砂界面（v1.2.2）**：统一单色线性 SVG 图标、拨动式锁定开关、按需展开搜索栏（`Alt + F`）、高密度单行目录与柔和跳转高亮，自动剥离 `You said` / `你说` 前缀并准确识别纯图/附件消息。
 
-## 安装指南
+## 快捷键
 
-### 方式一：Chrome / Edge 加载已解压扩展（推荐）
+| 快捷键 | 功能说明 |
+| :--- | :--- |
+| `Alt + L` | 开启 / 关闭「锁定页面位置」 |
+| `Alt + F` | 打开筛选搜索框（`Esc` 收起） |
+| `Alt + ↑` / `Alt + K` | 跳转到上一条提问 |
+| `Alt + ↓` / `Alt + J` | 跳转到下一条提问 |
+| `Alt + P` | 折叠 / 展开悬浮窗 |
 
-1. 下载或克隆本项目到本地电脑。
-2. 打开浏览器的扩展程序管理页面：
-   * **Chrome**: 访问 `chrome://extensions/`
-   * **Microsoft Edge**: 访问 `edge://extensions/`
-3. 开启**开发者模式**（Chrome在右上角，Edge在左下角）。
-4. 点击**「加载已解压的扩展程序」**（Load unpacked），选择 `gemini_dialog_box_zh` 文件夹即可。
-5. 打开 [Google Gemini](https://gemini.google.com/) 刷新页面即可生效。
+## 安装方法
 
-### 方式二：Tampermonkey 油猴脚本安装
+### 方式一：Chrome / Edge 开发者模式加载（推荐）
+1. 下载本仓库中的 `gemini_dialog_box_zh` 文件夹（英文界面请使用 `gemini_dialog_box_en`）。
+2. 打开浏览器扩展页（`chrome://extensions/` 或 `edge://extensions/`），开启右上角**开发者模式**。
+3. 点击**加载已解压的扩展程序**，选择 `gemini_dialog_box_zh` 文件夹即可。
 
-1. 安装浏览器插件 [Tampermonkey（篡改猴）](https://www.tampermonkey.net/)。
-2. 点击篡改猴图标 -> **「添加新脚本」**。
-3. 复制 `gemini_dialog_box_zh/gemini_dialog_box.js` 的代码并按 `Ctrl + S` 保存。
-4. 刷新 [Google Gemini](https://gemini.google.com/) 页面即可使用。
+### 方式二：油猴脚本
+1. 在浏览器中安装 [Tampermonkey](https://www.tampermonkey.net/) 或 [Violentmonkey](https://violentmonkey.github.io/) 扩展。
+2. 复制 `gemini_dialog_box_zh/gemini_dialog_box_zh.js` 全部代码并新建脚本保存，刷新 `https://gemini.google.com` 即可生效。
 
-## 目录结构
+## 更新日志
 
-```text
-gemini-dialog-box/
-├── gemini_dialog_box_zh/       # 中文版扩展文件夹 (直接可加载)
-│   ├── manifest.json
-│   └── gemini_dialog_box.js
-├── gemini_dialog_box_en/       # 英文版扩展文件夹 (直接可加载)
-│   ├── manifest.json
-│   └── gemini_dialog_box.js
-├── README.md                   # 中文说明文档（主页默认展示）
-├── README_en.md                # 英文说明文档
-└── LICENSE                     # MIT 开源许可证
-```
+### v1.2.2
+* 调整目录编号为倒序计数：最新一条对话固定编号为 `01`，向上翻阅历史对话时编号依次递增。
 
-## 快捷键列表
+### v1.2.1
+* 修复提问文本预览误判为 `[图片]` / `[附件]` 的问题：优先精准读取 Gemini 原生提问文本节点（`.query-text-line` / `.query-text`）。
+* 进一步精简视觉层级：搜索框改为按需展开（`Alt + F`）、锁定按钮升级为拨动开关样式、目录改为高密度单行省略、移除冗余底部状态栏并柔化跳转高亮效果。
 
-| 快捷键                   | 功能            |
-|:--------------------- |:------------- |
-| `Alt + ↑` / `Alt + K` | 切换到上一条已发送的提问框 |
-| `Alt + ↓` / `Alt + J` | 切换到下一条已发送的提问框 |
+### v1.2.0
+* 全套单色 SVG 图标与磨砂玻璃 UI 重构，零 `innerHTML` 全面兼容 `TrustedHTML` 与 `"world": "MAIN"` 源头滚动拦截。
+
+### v1.1.0 / v1.1.1
+* 新增锁定当前位置（`Alt + L`）、置顶对话锚点与一键跳转底部按钮。
+
+### v1.0.0
+* 首个正式版本发布。
 
 ## 开源协议
 
-[MIT](./LICENSE)
+本项目基于 [MIT License](./LICENSE) 开源。

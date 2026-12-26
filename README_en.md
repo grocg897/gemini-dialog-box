@@ -1,59 +1,54 @@
 # Gemini Dialog Box
 
-> 🌐 English | [中文说明文档](./README.md)
+**English** | [简体中文](./README.md)
 
-A lightweight user dialogue box built with AI, designed for Google Gemini Web. Have a good day!
+A minimal, refined floating navigator for **Gemini Web** (`https://gemini.google.com`). Quickly jump across long conversations, filter prompts on demand, copy or refill questions, **lock your reading scroll position**, and **pin key anchors** to the top. Works seamlessly as an unpacked **Chrome / Edge extension** (running in `"world": "MAIN"` with full `TrustedHTML` compliance) or a **Tampermonkey / Violentmonkey userscript**.
 
 ## Features
 
-- 📑 **Instant Dialogue Directory**: Automatically indexes all user-sent prompt boxes (`<user-query>`) in the active conversation into a clean sidebar list.
-- 🎯 **One-Click Smooth Jump**: Click any prompt item in the directory to smoothly scroll the viewport to that exact dialogue box with an eye-catching pulse highlight.
-- ⌨️ **Keyboard Navigation**: Press `Alt + ↑` (or `Alt + K`) for previous prompt, and `Alt + ↓` (or `Alt + J`) for next prompt.
-- 🔍 **Real-Time Search**: Filter through dozens of historical prompts in long chats instantly.
-- 📋 **Quick Copy & Refill**: Hover over any prompt to copy its content or refill it directly into Gemini's bottom input box for quick editing and resending.
-- 🌓 **Adaptive & Draggable**: Dark/Light mode theme auto-detection, collapsible mini floating pill, and draggable header.
+* **Strong Scroll Lock**: Intercepts native `scrollTop`, `scrollTo`, and `scrollIntoView` at the source alongside continuous rAF guarding and background-tab visibility recovery—preventing Gemini from auto-scrolling on follow-ups while keeping manual wheel scrolling smooth.
+* **Pinned Anchors**: Pin key prompts to a dedicated top section, saved automatically per conversation URL.
+* **Minimalist Glass UI (v1.2.2)**: Monochrome SVG icons, tactile toggle switch for Scroll Lock, on-demand search (`Alt + F`), compact single-line outline, soft jump highlight, and accurate prompt extraction with `You said` prefix removal.
 
-## Installation
-
-### Method 1: Chrome / Edge Unpacked Extension (Recommended)
-
-1. Download or clone this repository to your computer.
-2. Open your browser's extension management page:
-   - **Chrome**: Navigate to `chrome://extensions/`
-   - **Microsoft Edge**: Navigate to `edge://extensions/`
-3. Toggle on **Developer mode** (top-right on Chrome, bottom-left on Edge).
-4. Click **Load unpacked** and select the `gemini_dialog_box_en` folder.
-5. Visit [Google Gemini](https://gemini.google.com/) and refresh the page!
-
-### Method 2: Tampermonkey Userscript
-
-1. Install the [Tampermonkey](https://www.tampermonkey.net/) extension from the Chrome Web Store or Edge Add-ons.
-2. Click the Tampermonkey icon -> **Create a new script**.
-3. Copy and paste the content of `gemini_dialog_box_en/gemini_dialog_box.js` into the editor and press `Ctrl + S` to save.
-4. Refresh [Google Gemini](https://gemini.google.com/).
-
-## Project Structure
-
-```text
-gemini-dialog-box/
-├── gemini_dialog_box_en/       # English extension folder (ready to load)
-│   ├── manifest.json
-│   └── gemini_dialog_box.js
-├── gemini_dialog_box_zh/       # Chinese extension folder (ready to load)
-│   ├── manifest.json
-│   └── gemini_dialog_box.js
-├── README.md                   # Chinese documentation (rendered on homepage)
-├── README_en.md                # English documentation
-└── LICENSE                     # MIT License
-```
-
-## Shortcuts
+## Keyboard Shortcuts
 
 | Shortcut | Action |
 | :--- | :--- |
-| `Alt + ↑` / `Alt + K` | Switch to previous sent prompt box |
-| `Alt + ↓` / `Alt + J` | Switch to next sent prompt box |
+| `Alt + L` | Toggle **Scroll Lock** |
+| `Alt + F` | Open prompt filter (`Esc` to close) |
+| `Alt + ↑` / `Alt + K` | Jump to previous prompt |
+| `Alt + ↓` / `Alt + J` | Jump to next prompt |
+| `Alt + P` | Collapse / expand the floating panel |
+
+## Installation
+
+### Option 1: Unpacked Chrome / Edge Extension (Recommended)
+1. Download the `gemini_dialog_box_en` folder from this repository (or `gemini_dialog_box_zh` for Chinese UI).
+2. Open `chrome://extensions/` (or `edge://extensions/`) and enable **Developer mode**.
+3. Click **Load unpacked** and select the `gemini_dialog_box_en` folder.
+
+### Option 2: Userscript
+1. Install [Tampermonkey](https://www.tampermonkey.net/) or [Violentmonkey](https://violentmonkey.github.io/).
+2. Copy `gemini_dialog_box_en/gemini_dialog_box_en.js` into a new userscript, save, and refresh `https://gemini.google.com`.
+
+## Changelog
+
+### v1.2.2
+* Reversed outline numbering so the latest prompt is always `01` and earlier prompts count upward as you scroll up.
+
+### v1.2.1
+* Fixed prompt preview extraction mistakenly showing `[Image]` / `[Attachment]` on text prompts by reading Gemini's native `.query-text-line` / `.query-text` nodes directly.
+* Further streamlined the UI: on-demand search bar (`Alt + F`), tactile toggle switch for Scroll Lock, compact single-line outline rows, removed footer clutter, and softened jump highlight.
+
+### v1.2.0
+* Redesigned UI with monochrome SVG icons, frosted glass styling, zero `innerHTML` for full `TrustedHTML` compliance in `"world": "MAIN"`, and `scrollTop` setter interception.
+
+### v1.1.0 / v1.1.1
+* Added Scroll Lock (`Alt + L`), Pinned Anchors, and quick Bottom jump button.
+
+### v1.0.0
+* Initial release.
 
 ## License
 
-[MIT](./LICENSE)
+Licensed under the [MIT License](./LICENSE).
