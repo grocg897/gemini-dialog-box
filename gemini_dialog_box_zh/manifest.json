@@ -1,20 +1,17 @@
 {
   "manifest_version": 3,
   "name": "Gemini 对话框导航器 (Gemini Dialog Box)",
-  "version": "1.0.0",
-  "description": "在 Google Gemini 对话页面右侧生成历史提问目录，支持平滑跳转、快捷键上下切换与关键词搜索。",
-  "permissions": [],
-  "host_permissions": [
-    "https://gemini.google.com/*"
-  ],
+  "version": "1.2.2",
+  "description": "适用于 Gemini 网页端的极简高质感对话导航悬浮窗：支持提问目录跳转、搜索、复制回填、强力锁定页面防自动滚动、置顶锚点。",
   "content_scripts": [
     {
       "matches": [
         "https://gemini.google.com/*"
       ],
       "js": [
-        "gemini_dialog_box.js"
+        "gemini_dialog_box_zh.js"
       ],
+      "world": "MAIN",
       "run_at": "document_idle"
     }
   ]
