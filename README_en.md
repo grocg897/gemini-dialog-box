@@ -8,7 +8,7 @@ A minimal, refined floating navigator for **Gemini Web** (`https://gemini.google
 
 * **Strong Scroll Lock**: Intercepts native `scrollTop`, `scrollTo`, and `scrollIntoView` at the source alongside continuous rAF guarding and background-tab visibility recovery—preventing Gemini from auto-scrolling on follow-ups while keeping manual wheel scrolling smooth.
 * **Pinned Anchors**: Pin key prompts to a dedicated top section, saved automatically per conversation URL.
-* **Minimalist Glass UI (v1.2.2)**: Monochrome SVG icons, tactile toggle switch for Scroll Lock, on-demand search (`Alt + F`), compact single-line outline, soft jump highlight, and accurate prompt extraction with `You said` prefix removal.
+* **Minimalist Glass UI (v1.2.3)**: Monochrome SVG icons, tactile toggle switch for Scroll Lock, on-demand search (`Alt + F`), compact single-line outline, soft jump highlight, and accurate prompt extraction with `You said` prefix removal.
 
 ## Keyboard Shortcuts
 
@@ -32,6 +32,10 @@ A minimal, refined floating navigator for **Gemini Web** (`https://gemini.google
 2. Copy `gemini_dialog_box_en/gemini_dialog_box_en.js` into a new userscript, save, and refresh `https://gemini.google.com`.
 
 ## Changelog
+
+### v1.2.3
+* Upgraded Scroll Lock to an anchor-first engine with text-fingerprint recovery, preventing downward jumps when Gemini virtualizes/unmounts earlier turns or appends new replies.
+* Moved native scroll interception to `document_start` and added `window.scroll*` and `HTMLElement.prototype.focus({ preventScroll: true })` guards.
 
 ### v1.2.2
 * Reversed outline numbering so the latest prompt is always `01` and earlier prompts count upward as you scroll up.
