@@ -1,13 +1,13 @@
 // ==UserScript==
 // @name         Gemini Dialog Box
 // @namespace    https://github.com/grocg897/gemini-dialog-box
-// @version      1.2.2
+// @version      1.2.3
 // @description  A minimal, refined floating navigator for Gemini Web with prompt jumping, search, copy/refill, strong Scroll Lock, and Pinned Anchors.
 // @author       Grocg
 // @match        https://gemini.google.com/*
 // @grant        none
 // @license      MIT
-// @run-at       document-idle
+// @run-at       document-start
 // ==/UserScript==
 
 (function () {
@@ -202,6 +202,8 @@
     lockedWindowY: 0,
     lockedAnchorEl: null,
     lockedAnchorOffset: 0,
+    lockedAnchorText: '',
+    lockedContainer: null,
     lastUserScrollAt: 0,
     isInternalJump: false,
     isRestoring: false,
@@ -330,21 +332,64 @@
     return document.scrollingElement || document.documentElement;
   }
 
+  function getAnchorFingerprint(el) {
+    if (!el) return '';
+    return (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 72);
+  }
+
+  function getAnchorCandidates() {
+    const blocks = document.querySelectorAll(
+      'user-query, model-response p, model-response li, model-response pre, model-response h1, model-response h2, model-response h3, model-response, [data-message-author-role]'
+    );
+    return Array.from(blocks).filter((el) => !isInsidePanel(el) && !isInsideSidebar(el));
+  }
+
   function captureVisibleAnchor(primaryContainer) {
     state.lockedAnchorEl = null;
     state.lockedAnchorOffset = 0;
+    state.lockedAnchorText = '';
+    state.lockedContainer = primaryContainer || null;
     if (!primaryContainer) return;
 
     const cRect = primaryContainer.getBoundingClientRect();
-    const blocks = document.querySelectorAll('user-query, model-response, [data-message-author-role]');
-    for (const b of blocks) {
-      const r = b.getBoundingClientRect();
-      if (r.bottom > cRect.top + 12 && r.top < cRect.bottom) {
-        state.lockedAnchorEl = b;
-        state.lockedAnchorOffset = r.top - cRect.top;
-        return;
+    const topEdge = Math.max(cRect.top, 0);
+    const bottomEdge = Math.min(cRect.bottom, window.innerHeight);
+
+    const candidates = getAnchorCandidates();
+    let best = null;
+    let bestScore = Infinity;
+
+    for (const el of candidates) {
+      const r = el.getBoundingClientRect();
+      if (r.height < 8) continue;
+      if (r.bottom <= topEdge + 10 || r.top >= bottomEdge - 10) continue;
+      const fp = getAnchorFingerprint(el);
+      if (fp.length < 4) continue;
+      // Prefer an element whose top is closest to the top edge of the viewport
+      const score = Math.abs(r.top - topEdge);
+      if (score < bestScore) {
+        bestScore = score;
+        best = { el, offset: r.top - cRect.top, fp };
       }
     }
+
+    if (best) {
+      state.lockedAnchorEl = best.el;
+      state.lockedAnchorOffset = best.offset;
+      state.lockedAnchorText = best.fp;
+    }
+  }
+
+  function reacquireAnchorByText() {
+    if (!state.lockedAnchorText) return null;
+    const candidates = getAnchorCandidates();
+    for (const el of candidates) {
+      if (getAnchorFingerprint(el) === state.lockedAnchorText) {
+        state.lockedAnchorEl = el;
+        return el;
+      }
+    }
+    return null;
   }
 
   function captureAllScrollPositions() {
@@ -381,40 +426,61 @@
     if (!state.scrollLocked || state.isInternalJump || state.isRestoring) return;
 
     const now = Date.now();
-    const userScrolling = now - state.lastUserScrollAt <= 220;
+    const userScrolling = now - state.lastUserScrollAt <= 160;
+    const primary =
+      (state.lockedContainer && state.lockedContainer.isConnected ? state.lockedContainer : null) ||
+      getPrimaryScrollContainer();
 
-    let anyActiveContainer = false;
+    if (userScrolling) {
+      for (const el of state.lockedPositions.keys()) {
+        if (!el.isConnected) {
+          state.lockedPositions.delete(el);
+          continue;
+        }
+        state.lockedPositions.set(el, el.scrollTop);
+      }
+      if (primary) state.lockedPositions.set(primary, primary.scrollTop);
+      state.lockedWindowY = window.scrollY;
+      captureVisibleAnchor(primary);
+      return;
+    }
+
+    // 1. Anchor-first restoration (immune to virtual-scroll unmounting / height changes above viewport)
+    let anchor = state.lockedAnchorEl;
+    if (!anchor || !anchor.isConnected) {
+      anchor = reacquireAnchorByText();
+    }
+
+    let anchorRestoredPrimary = false;
+    if (anchor && anchor.isConnected && primary && primary !== document.scrollingElement) {
+      const cRect = primary.getBoundingClientRect();
+      const aRect = anchor.getBoundingClientRect();
+      const drift = aRect.top - cRect.top - state.lockedAnchorOffset;
+      if (Math.abs(drift) > 1.5) {
+        const maxTop = Math.max(0, primary.scrollHeight - primary.clientHeight);
+        const targetTop = Math.min(maxTop, Math.max(0, primary.scrollTop + drift));
+        instantSetScrollTop(primary, targetTop);
+      }
+      state.lockedPositions.set(primary, primary.scrollTop);
+      anchorRestoredPrimary = true;
+    }
+
+    // 2. Secondary raw scrollTop guard for other containers (or primary if no anchor exists yet)
     for (const [el, savedTop] of state.lockedPositions.entries()) {
       if (!el.isConnected) {
         state.lockedPositions.delete(el);
         continue;
       }
-      if (el !== document.scrollingElement) anyActiveContainer = true;
-      if (userScrolling) {
-        if (Math.abs(el.scrollTop - savedTop) > 1) {
-          state.lockedPositions.set(el, el.scrollTop);
-        }
-      } else if (Math.abs(el.scrollTop - savedTop) > 1) {
+      if (el === primary && (anchorRestoredPrimary || state.lockedAnchorText)) {
+        // If anchor was temporarily unmounted by virtual scroller, do NOT slam scrollTop to a huge stale value
+        continue;
+      }
+      if (Math.abs(el.scrollTop - savedTop) > 1) {
         instantSetScrollTop(el, savedTop);
       }
     }
 
-    if (!anyActiveContainer && !userScrolling && state.lockedAnchorEl && state.lockedAnchorEl.isConnected) {
-      const primary = getPrimaryScrollContainer();
-      if (primary && primary !== document.scrollingElement) {
-        const cRect = primary.getBoundingClientRect();
-        const aRect = state.lockedAnchorEl.getBoundingClientRect();
-        const drift = aRect.top - cRect.top - state.lockedAnchorOffset;
-        const targetTop = Math.max(0, primary.scrollTop + drift);
-        instantSetScrollTop(primary, targetTop);
-        state.lockedPositions.set(primary, targetTop);
-      }
-    }
-
-    if (userScrolling) {
-      state.lockedWindowY = window.scrollY;
-      captureVisibleAnchor(getPrimaryScrollContainer());
-    } else if (Math.abs(window.scrollY - state.lockedWindowY) > 1) {
+    if (Math.abs(window.scrollY - state.lockedWindowY) > 1) {
       state.isRestoring = true;
       try {
         nativeWindowScrollTo({ top: state.lockedWindowY, behavior: 'instant' });
@@ -558,6 +624,9 @@
     const origScrollIntoViewIfNeeded = Element.prototype.scrollIntoViewIfNeeded;
     const origScroll = Element.prototype.scroll;
     const origScrollBy = Element.prototype.scrollBy;
+    const origWindowScroll = window.scroll.bind(window);
+    const origWindowScrollBy = window.scrollBy.bind(window);
+    const origFocus = HTMLElement.prototype.focus;
 
     const shouldBlock = (el) =>
       state.scrollLocked &&
@@ -565,7 +634,13 @@
       !state.isRestoring &&
       !isInsidePanel(el) &&
       !isInsideSidebar(el) &&
-      Date.now() - state.lastUserScrollAt > 220;
+      Date.now() - state.lastUserScrollAt > 160;
+
+    const shouldBlockWindow = () =>
+      state.scrollLocked &&
+      !state.isInternalJump &&
+      !state.isRestoring &&
+      Date.now() - state.lastUserScrollAt > 160;
 
     Element.prototype.scrollIntoView = function (...args) {
       if (state.scrollLocked && !state.isInternalJump && !isInsidePanel(this)) return;
@@ -594,6 +669,31 @@
       return origScrollBy.apply(this, args);
     };
 
+    window.scrollTo = function (...args) {
+      if (shouldBlockWindow()) return;
+      return nativeWindowScrollTo(...args);
+    };
+
+    window.scroll = function (...args) {
+      if (shouldBlockWindow()) return;
+      return origWindowScroll(...args);
+    };
+
+    window.scrollBy = function (...args) {
+      if (shouldBlockWindow()) return;
+      return origWindowScrollBy(...args);
+    };
+
+    HTMLElement.prototype.focus = function (options) {
+      if (state.scrollLocked && !state.isInternalJump && !isInsidePanel(this)) {
+        if (options && typeof options === 'object') {
+          return origFocus.call(this, Object.assign({}, options, { preventScroll: true }));
+        }
+        return origFocus.call(this, { preventScroll: true });
+      }
+      return origFocus.apply(this, arguments);
+    };
+
     if (nativeScrollTopDesc && nativeScrollTopDesc.configurable && nativeScrollTopDesc.set) {
       try {
         Object.defineProperty(Element.prototype, 'scrollTop', {
@@ -618,20 +718,16 @@
     if (!target || target.nodeType !== 1 || isInsidePanel(target) || isInsideSidebar(target)) return;
 
     const now = Date.now();
-    if (now - state.lastUserScrollAt <= 220) {
+    if (now - state.lastUserScrollAt <= 160) {
       state.lockedPositions.set(target, target.scrollTop);
       state.lockedWindowY = window.scrollY;
-      captureVisibleAnchor(target);
+      if (target !== document.scrollingElement) {
+        captureVisibleAnchor(target);
+      }
       return;
     }
 
-    if (!state.lockedPositions.has(target)) {
-      state.lockedPositions.set(target, 0);
-    }
-    const savedTop = state.lockedPositions.get(target);
-    if (Math.abs(target.scrollTop - savedTop) > 1) {
-      instantSetScrollTop(target, savedTop);
-    }
+    enforceAllLockedPositions();
   }
 
   function setScrollLock(enabled, silent = false) {
@@ -646,6 +742,8 @@
       stopContinuousLockLoop();
       state.lockedPositions.clear();
       state.lockedAnchorEl = null;
+      state.lockedAnchorText = '';
+      state.lockedContainer = null;
     }
 
     updateLockUI();
@@ -1425,7 +1523,7 @@
       { className: 'gdb-header', id: 'gdb-drag-handle' },
       h(
         'div',
-        { className: 'gdb-title-wrap', title: 'Gemini Dialog Box v1.2.2 (Alt+L Lock · Alt+↑↓ Jump · Alt+F Search · Alt+P Collapse)' },
+        { className: 'gdb-title-wrap', title: 'Gemini Dialog Box v1.2.3 (Alt+L Lock · Alt+↑↓ Jump · Alt+F Search · Alt+P Collapse)' },
         h('span', { className: 'gdb-status-dot', title: 'Scroll locked' }),
         h('span', { textContent: 'Outline' }),
         countBadgeEl
@@ -1719,9 +1817,15 @@
   }
 
   // -------------------- Init --------------------
+  // Install native scroll interceptors immediately at document_start before Gemini caches them
+  patchNativeScrollMethods();
+
   function init() {
+    if (!document.body || !document.head) {
+      setTimeout(init, 50);
+      return;
+    }
     injectStyles();
-    patchNativeScrollMethods();
     attachUserIntentListeners();
     buildPanel();
     bindShortcuts();

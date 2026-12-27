@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Gemini Dialog Box",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "description": "A minimal, refined floating navigator for Gemini Web with prompt jumping, search, copy/refill, strong Scroll Lock, and Pinned Anchors.",
   "content_scripts": [
     {
@@ -12,7 +12,7 @@
         "gemini_dialog_box_en.js"
       ],
       "world": "MAIN",
-      "run_at": "document_idle"
+      "run_at": "document_start"
     }
   ]
 }
