@@ -1,4 +1,4 @@
-# Gemini Dialog Box (English Extension Package v1.2.3)
+# Gemini Dialog Box (English Extension Package v1.2.9)
 
 This folder contains the ready-to-load **English** Chrome / Edge extension package:
 
