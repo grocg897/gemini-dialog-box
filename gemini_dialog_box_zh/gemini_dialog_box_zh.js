@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini 对话框导航器 (Gemini Dialog Box)
 // @namespace    https://github.com/grocg897/gemini-dialog-box
-// @version      1.2.3
+// @version      1.2.9
 // @description  适用于 Gemini 网页端的极简高质感对话导航悬浮窗：支持提问目录跳转、搜索、复制回填、强力锁定页面防自动滚动、置顶锚点。
 // @author       Grocg
 // @match        https://gemini.google.com/*
@@ -31,6 +31,20 @@
     '.user-query-container',
     '.query-content',
   ];
+
+  const PRIMARY_CHAT_SCROLLER_SELECTOR = 'infinite-scroller[data-test-id="chat-history-container"]';
+  const MAIN_CHAT_AREA_SELECTOR =
+    'bard-sidenav-content, chat-window, infinite-scroller[data-test-id="chat-history-container"], main';
+  const SIDEBAR_SELECTOR =
+    'side-navigation-v2, bard-sidenav-drawer, mat-sidenav, [role="navigation"], nav';
+  const TURN_SELECTOR = '.conversation-container, user-query, model-response, [data-message-author-role]';
+  const NESTED_SCROLLER_SKIP =
+    'model-response, user-query, message-content, response-container, .response-container, .query-content, pre, code-block, table, rich-textarea, .ql-editor, [contenteditable="true"], textarea';
+  const INPUT_AREA_SELECTOR =
+    'rich-textarea, .ql-editor, [contenteditable="true"], textarea, input, input-area-v2, input-container, .input-area-container, .input-area';
+  const DRIFT_EPSILON = 0.5;
+  const USER_SCROLL_GRACE_MS = 380;
+  const RECOVERY_IDLE_GRACE_MS = 600;
 
   // -------------------- TrustedHTML-Safe SVG Icon Builder (Pure DOM & SVG) --------------------
   const ICON_DEFS = {
@@ -187,6 +201,7 @@
   // -------------------- Native Scroll Descriptors --------------------
   const nativeScrollTopDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
   const nativeScrollTo = Element.prototype.scrollTo;
+  const nativeScrollIntoView = Element.prototype.scrollIntoView;
   const nativeWindowScrollTo = window.scrollTo.bind(window);
 
   // -------------------- State --------------------
@@ -200,10 +215,19 @@
     scrollLocked: false,
     lockedPositions: new Map(),
     lockedWindowY: 0,
-    lockedAnchorEl: null,
-    lockedAnchorOffset: 0,
+    lockedAnchors: [],
     lockedAnchorText: '',
+    lockedPromptCount: 0,
+    resizeObserver: null,
+    observedForLock: new Set(),
+    observerRefreshPending: false,
+    shadowRootsSeen: new Set(),
+    scrollListenedTargets: new WeakSet(),
+    lastShadowScanAt: 0,
     lockedContainer: null,
+    recoveryLastProgressAt: 0,
+    recoveryLastNudgeAt: 0,
+    recoveryLastCount: 0,
     lastUserScrollAt: 0,
     isInternalJump: false,
     isRestoring: false,
@@ -254,21 +278,61 @@
 
   // -------------------- Bulletproof Scroll Lock Engine --------------------
   function isInsidePanel(node) {
-    return !!(node && node.nodeType === 1 && node.closest && node.closest('#gdb-root'));
+    const el = node && node.nodeType === 3 ? node.parentElement : node;
+    return !!(el && el.nodeType === 1 && el.closest && el.closest('#gdb-root'));
   }
 
   function isInsideSidebar(node) {
-    return !!(
-      node &&
-      node.nodeType === 1 &&
-      node.closest &&
-      node.closest('bard-sidenav, side-navigation-v2, [role="navigation"], nav')
-    );
+    const el = node && node.nodeType === 3 ? node.parentElement : node;
+    if (!el || el.nodeType !== 1 || !el.closest) return false;
+    if (el.closest(MAIN_CHAT_AREA_SELECTOR)) return false;
+    return !!el.closest(SIDEBAR_SELECTOR);
+  }
+
+  function getParentAcrossShadow(node) {
+    if (!node) return null;
+    if (node.parentElement) return node.parentElement;
+    const root = node.getRootNode ? node.getRootNode() : null;
+    return root && root.host ? root.host : null;
+  }
+
+  function containsAcrossShadow(ancestor, node) {
+    for (let cur = node; cur; cur = getParentAcrossShadow(cur)) {
+      if (cur === ancestor) return true;
+    }
+    return false;
+  }
+
+  function isInsideInputArea(node) {
+    return !!(node && node.nodeType === 1 && node.closest && node.closest(INPUT_AREA_SELECTOR));
+  }
+
+  function isNestedContentScroller(el) {
+    return !!(el && el.nodeType === 1 && el.closest && el.closest(NESTED_SCROLLER_SKIP));
+  }
+
+  function isExplicitChatScroller(el) {
+    if (!el || el.nodeType !== 1 || isInsidePanel(el) || isInsideSidebar(el)) return false;
+    if (!el.matches || !el.matches(PRIMARY_CHAT_SCROLLER_SELECTOR)) return false;
+    const oy = window.getComputedStyle(el).overflowY;
+    return oy === 'auto' || oy === 'scroll' || oy === 'overlay' || el.scrollTop !== 0;
+  }
+
+  function getExplicitChatScroller() {
+    const direct = document.querySelector(PRIMARY_CHAT_SCROLLER_SELECTOR);
+    if (isExplicitChatScroller(direct)) return direct;
+    for (const root of state.shadowRootsSeen) {
+      if (!root || !root.querySelector) continue;
+      const inShadow = root.querySelector(PRIMARY_CHAT_SCROLLER_SELECTOR);
+      if (isExplicitChatScroller(inShadow)) return inShadow;
+    }
+    return null;
   }
 
   function isScrollableElement(el) {
     if (!el || el.nodeType !== 1 || isInsidePanel(el) || isInsideSidebar(el)) return false;
-    if (el.scrollTop > 0) return true;
+    if (isExplicitChatScroller(el)) return true;
+    if (el.scrollTop !== 0) return true;
     const style = window.getComputedStyle(el);
     const oy = style.overflowY;
     if (oy !== 'auto' && oy !== 'scroll' && oy !== 'overlay') return false;
@@ -276,16 +340,9 @@
   }
 
   function collectAncestors(startEl, outSet) {
-    let cur = startEl;
-    while (cur) {
+    for (let cur = startEl; cur; cur = getParentAcrossShadow(cur)) {
       if (cur.nodeType === 1 && isScrollableElement(cur)) {
         outSet.add(cur);
-      }
-      if (cur.parentElement) {
-        cur = cur.parentElement;
-      } else {
-        const root = cur.getRootNode ? cur.getRootNode() : null;
-        cur = root && root.host ? root.host : null;
       }
     }
   }
@@ -299,6 +356,7 @@
         outSet.add(el);
       }
       if (el.shadowRoot) {
+        registerShadowRoot(el.shadowRoot);
         scanScrollableTree(el.shadowRoot, outSet);
       }
     }
@@ -306,8 +364,11 @@
 
   function findChatScrollContainers() {
     const result = new Set();
+    const explicit = getExplicitChatScroller();
+    if (explicit) result.add(explicit);
+
     const anchors = document.querySelectorAll(
-      'user-query, model-response, [data-message-author-role], infinite-scroller, chat-window'
+      'user-query, model-response, [data-message-author-role], infinite-scroller[data-test-id="chat-history-container"], infinite-scroller, chat-window'
     );
     for (const a of anchors) {
       collectAncestors(a, result);
@@ -323,8 +384,47 @@
     return Array.from(result);
   }
 
+  function isRootScroller(el) {
+    return !el || el === document.scrollingElement || el === document.documentElement || el === document.body;
+  }
+
+  // Walks up (crossing shadow boundaries) to the real chat scroller, prioritizing Gemini's chat-history-container
+  // and skipping nested content scrollers (code blocks, tables, the input editor).
+  function getScrollContainerFor(el) {
+    let cur = getParentAcrossShadow(el);
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      if (isExplicitChatScroller(cur)) {
+        return cur;
+      }
+      if (!isInsidePanel(cur) && !isInsideSidebar(cur) && !isNestedContentScroller(cur)) {
+        const style = window.getComputedStyle(cur);
+        const oy = style.overflowY;
+        const canScroll =
+          (oy === 'auto' || oy === 'scroll' || oy === 'overlay') &&
+          cur.scrollHeight > cur.clientHeight + 2;
+        if (canScroll || cur.scrollTop !== 0) {
+          return cur;
+        }
+      }
+      cur = getParentAcrossShadow(cur);
+    }
+    return getExplicitChatScroller() || document.scrollingElement || document.documentElement;
+  }
+
   function getPrimaryScrollContainer() {
-    const all = findChatScrollContainers().filter((el) => el !== document.scrollingElement);
+    const explicit = getExplicitChatScroller();
+    if (explicit) return explicit;
+    const seed =
+      (state.prompts.find((p) => p.el && p.el.isConnected) || {}).el ||
+      document.querySelector(QUERY_SELECTORS.join(', ')) ||
+      document.querySelector('model-response');
+    if (seed) {
+      const c = getScrollContainerFor(seed);
+      if (c) return c;
+    }
+    const all = findChatScrollContainers().filter(
+      (el) => el !== document.scrollingElement && !isNestedContentScroller(el) && !isInsideInputArea(el)
+    );
     if (all.length > 0) {
       all.sort((a, b) => b.scrollHeight - a.scrollHeight);
       return all[0];
@@ -332,64 +432,268 @@
     return document.scrollingElement || document.documentElement;
   }
 
+  function getContainerTop(container) {
+    if (isRootScroller(container)) return 0;
+    return container.getBoundingClientRect().top;
+  }
+
+  function getVisibleBounds(container) {
+    if (isRootScroller(container)) return { top: 0, bottom: window.innerHeight };
+    const r = container.getBoundingClientRect();
+    return { top: Math.max(r.top, 0), bottom: Math.min(r.bottom, window.innerHeight) };
+  }
+
+  function isAtScrollEdge(container) {
+    const el = isRootScroller(container) ? document.scrollingElement || document.documentElement : container;
+    if (!el) return false;
+    const max = Math.max(0, el.scrollHeight - el.clientHeight);
+    if (max <= 0.5) return false;
+    const pos = Math.abs(el.scrollTop);
+    return pos <= 0.5 || pos >= max - 0.5;
+  }
+
   function getAnchorFingerprint(el) {
     if (!el) return '';
     return (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 72);
   }
 
-  function getAnchorCandidates() {
-    const blocks = document.querySelectorAll(
-      'user-query, model-response p, model-response li, model-response pre, model-response h1, model-response h2, model-response h3, model-response, [data-message-author-role]'
-    );
-    return Array.from(blocks).filter((el) => !isInsidePanel(el) && !isInsideSidebar(el));
+  function fingerprintMatches(a, b) {
+    if (!a || !b) return false;
+    if (a === b) return true;
+    return Math.min(a.length, b.length) >= 16 && (a.startsWith(b) || b.startsWith(a));
   }
 
-  function captureVisibleAnchor(primaryContainer) {
-    state.lockedAnchorEl = null;
-    state.lockedAnchorOffset = 0;
+  function getAnchorCandidates() {
+    const set = new Set();
+    for (const p of state.prompts) {
+      if (p.el && p.el.isConnected) set.add(p.el);
+    }
+    const sel = [
+      ...QUERY_SELECTORS,
+      'model-response',
+      'message-content',
+      '[data-message-author-role]',
+      '.response-container',
+      'model-response p',
+      'model-response li',
+      'model-response pre',
+      'model-response h1',
+      'model-response h2',
+      'model-response h3',
+      'message-content p',
+      'message-content li',
+      'message-content pre',
+      'main p',
+      'main li',
+    ].join(', ');
+    document.querySelectorAll(sel).forEach((el) => {
+      if (!isInsidePanel(el) && !isInsideSidebar(el) && !isInsideInputArea(el)) set.add(el);
+    });
+    return Array.from(set);
+  }
+
+  function isPageVisible() {
+    return !document.hidden && document.visibilityState !== 'hidden' && window.innerHeight >= 100;
+  }
+
+  function countLivePrompts() {
+    for (const sel of QUERY_SELECTORS) {
+      const found = document.querySelectorAll(sel);
+      if (found.length > 0) return found.length;
+    }
+    return state.prompts.length;
+  }
+
+  function makeAnchorRecord(el, container, kind) {
+    return {
+      el,
+      container,
+      offset: el.getBoundingClientRect().top - getContainerTop(container),
+      fp: getAnchorFingerprint(el),
+      kind,
+    };
+  }
+
+  // Dual anchors: a fine paragraph-level anchor + its conversation-turn anchor (fallback when the paragraph is re-rendered)
+  function captureVisibleAnchor(preferredContainer) {
+    if (!isPageVisible()) return;
+    const explicitScroller = getExplicitChatScroller();
+    const chatScroller =
+      explicitScroller ||
+      (preferredContainer &&
+      preferredContainer.isConnected &&
+      !isNestedContentScroller(preferredContainer) &&
+      !isInsideInputArea(preferredContainer)
+        ? preferredContainer
+        : getPrimaryScrollContainer());
+
+    state.lockedAnchors = [];
     state.lockedAnchorText = '';
-    state.lockedContainer = primaryContainer || null;
-    if (!primaryContainer) return;
+    state.lockedContainer = chatScroller || null;
+    state.lockedPromptCount = countLivePrompts();
 
-    const cRect = primaryContainer.getBoundingClientRect();
-    const topEdge = Math.max(cRect.top, 0);
-    const bottomEdge = Math.min(cRect.bottom, window.innerHeight);
-
-    const candidates = getAnchorCandidates();
+    const bounds = getVisibleBounds(chatScroller);
+    const scopeToScroller = !!chatScroller && !isRootScroller(chatScroller);
     let best = null;
     let bestScore = Infinity;
+    let bestTurn = null;
+    let bestTurnScore = Infinity;
 
-    for (const el of candidates) {
+    for (const el of getAnchorCandidates()) {
       const r = el.getBoundingClientRect();
-      if (r.height < 8) continue;
-      if (r.bottom <= topEdge + 10 || r.top >= bottomEdge - 10) continue;
-      const fp = getAnchorFingerprint(el);
-      if (fp.length < 4) continue;
-      // Prefer an element whose top is closest to the top edge of the viewport
-      const score = Math.abs(r.top - topEdge);
-      if (score < bestScore) {
+      if (r.height < 8 || r.width < 40) continue;
+      if (r.bottom <= bounds.top + 8 || r.top >= bounds.bottom - 8) continue;
+      if (scopeToScroller && !chatScroller.contains(el) && !containsAcrossShadow(chatScroller, el)) continue;
+      if (getAnchorFingerprint(el).length < 4) continue;
+      const delta = r.top - bounds.top;
+      const score = delta >= 0 ? delta : -delta * 1.5;
+      if (el.matches(TURN_SELECTOR)) {
+        if (score < bestTurnScore) {
+          bestTurnScore = score;
+          bestTurn = el;
+        }
+      } else if (score < bestScore) {
         bestScore = score;
-        best = { el, offset: r.top - cRect.top, fp };
+        best = el;
       }
     }
 
-    if (best) {
-      state.lockedAnchorEl = best.el;
-      state.lockedAnchorOffset = best.offset;
-      state.lockedAnchorText = best.fp;
+    const container = chatScroller || (best ? getScrollContainerFor(best) : null);
+    const turnEl = (best && best.closest && best.closest(TURN_SELECTOR)) || bestTurn;
+    if (best) state.lockedAnchors.push(makeAnchorRecord(best, container, 'fine'));
+    if (turnEl && turnEl !== best && turnEl.isConnected) {
+      state.lockedAnchors.push(makeAnchorRecord(turnEl, container, 'turn'));
     }
+    if (state.lockedAnchors.length > 0) state.lockedAnchorText = state.lockedAnchors[0].fp;
+    if (state.scrollLocked) scheduleLockObserverRefresh();
   }
 
-  function reacquireAnchorByText() {
-    if (!state.lockedAnchorText) return null;
-    const candidates = getAnchorCandidates();
-    for (const el of candidates) {
-      if (getAnchorFingerprint(el) === state.lockedAnchorText) {
-        state.lockedAnchorEl = el;
+  function reacquireAnchor(rec) {
+    if (!rec || !rec.fp) return null;
+    const wantTurn = rec.kind === 'turn';
+    for (const el of getAnchorCandidates()) {
+      if (wantTurn !== el.matches(TURN_SELECTOR)) continue;
+      if (fingerprintMatches(getAnchorFingerprint(el), rec.fp)) {
+        rec.el = el;
+        rec.container = getScrollContainerFor(el);
         return el;
       }
     }
     return null;
+  }
+
+  function resolveActiveAnchor() {
+    for (const rec of state.lockedAnchors) {
+      if (rec.el && rec.el.isConnected) return rec;
+    }
+    for (const rec of state.lockedAnchors) {
+      if (reacquireAnchor(rec)) return rec;
+    }
+    return null;
+  }
+
+  function measureAnchorDrift(rec) {
+    if (!rec.container || !rec.container.isConnected) rec.container = getScrollContainerFor(rec.el);
+    return rec.el.getBoundingClientRect().top - getContainerTop(rec.container) - rec.offset;
+  }
+
+  // -------- Shadow DOM coverage: scroll events are not composed, document-level CSS does not pierce shadow roots --------
+  function ensureScrollListener(el) {
+    if (!el || el.nodeType !== 1 || state.scrollListenedTargets.has(el)) return;
+    const root = el.getRootNode ? el.getRootNode() : document;
+    if (root === document || state.shadowRootsSeen.has(root)) return;
+    state.scrollListenedTargets.add(el);
+    el.addEventListener('scroll', handleAnyScroll, { passive: true });
+  }
+
+  function registerShadowRoot(root) {
+    if (!root || state.shadowRootsSeen.has(root)) return;
+    state.shadowRootsSeen.add(root);
+    try {
+      root.addEventListener('scroll', handleAnyScroll, { passive: true, capture: true });
+    } catch {
+      // ignore
+    }
+    if (state.scrollLocked) applyLockSheetToShadowRoot(root, true);
+  }
+
+  let lockSheet = null;
+  function getLockSheet() {
+    if (lockSheet) return lockSheet;
+    try {
+      lockSheet = new CSSStyleSheet();
+      lockSheet.replaceSync(
+        '*, :host { overflow-anchor: none !important; scroll-behavior: auto !important; scroll-snap-type: none !important; }'
+      );
+    } catch {
+      lockSheet = null;
+    }
+    return lockSheet;
+  }
+
+  function applyLockSheetToShadowRoot(root, enabled) {
+    const sheet = getLockSheet();
+    if (!sheet || !root || !('adoptedStyleSheets' in root)) return;
+    try {
+      const list = Array.from(root.adoptedStyleSheets || []);
+      const has = list.includes(sheet);
+      if (enabled && !has) root.adoptedStyleSheets = [...list, sheet];
+      else if (!enabled && has) root.adoptedStyleSheets = list.filter((s) => s !== sheet);
+    } catch {
+      // ignore
+    }
+  }
+
+  // -------- Same-frame (after layout, before paint) correction via ResizeObserver --------
+  function scheduleLockObserverRefresh() {
+    if (state.observerRefreshPending) return;
+    state.observerRefreshPending = true;
+    setTimeout(() => {
+      state.observerRefreshPending = false;
+      if (state.scrollLocked) refreshLockResizeObserver();
+    }, 0);
+  }
+
+  function refreshLockResizeObserver() {
+    if (typeof ResizeObserver !== 'function' || !state.scrollLocked) return;
+    if (!state.resizeObserver) {
+      state.resizeObserver = new ResizeObserver(() => {
+        if (!state.scrollLocked || Date.now() - state.lastUserScrollAt <= USER_SCROLL_GRACE_MS) return;
+        enforceAllLockedPositions();
+      });
+    }
+    const targets = new Set([document.documentElement]);
+    const c = state.lockedContainer;
+    if (c && c.nodeType === 1 && c.isConnected) {
+      targets.add(c);
+      const kids = Array.from(c.children);
+      for (const k of kids) {
+        targets.add(k);
+        if (kids.length < 4) {
+          for (const g of k.children) {
+            targets.add(g);
+            if (targets.size > 400) break;
+          }
+        }
+        if (targets.size > 400) break;
+      }
+      if (c.querySelectorAll && targets.size <= 400) {
+        for (const turn of c.querySelectorAll('.conversation-container')) {
+          targets.add(turn);
+          if (targets.size > 400) break;
+        }
+      }
+    }
+    for (const rec of state.lockedAnchors) {
+      if (rec.el && rec.el.isConnected) targets.add(rec.el);
+    }
+    for (const t of state.observedForLock) {
+      if (!targets.has(t)) state.resizeObserver.unobserve(t);
+    }
+    for (const t of targets) {
+      if (!state.observedForLock.has(t)) state.resizeObserver.observe(t);
+    }
+    state.observedForLock = targets;
   }
 
   function captureAllScrollPositions() {
@@ -397,41 +701,119 @@
     const containers = findChatScrollContainers();
     for (const el of containers) {
       state.lockedPositions.set(el, el.scrollTop);
+      ensureScrollListener(el);
     }
     state.lockedWindowY = window.scrollY;
     captureVisibleAnchor(getPrimaryScrollContainer());
+    if (state.lockedContainer && !isRootScroller(state.lockedContainer)) {
+      state.lockedPositions.set(state.lockedContainer, state.lockedContainer.scrollTop);
+      ensureScrollListener(state.lockedContainer);
+    }
   }
 
-  function instantSetScrollTop(el, top) {
-    if (!el) return;
-    if (Math.abs(el.scrollTop - top) <= 1) return;
+  // Strictly scopes state.isRestoring to a single atomic native scroll invocation — NEVER around dispatchEvent or callbacks
+  function runNativeRestoreCall(fn) {
     state.isRestoring = true;
     try {
-      try {
-        nativeScrollTo.call(el, { top, behavior: 'instant' });
-      } catch {
-        // fallback
-      }
-      if (nativeScrollTopDesc && nativeScrollTopDesc.set) {
-        nativeScrollTopDesc.set.call(el, top);
-      } else {
-        el.scrollTop = top;
-      }
+      return fn();
     } finally {
       state.isRestoring = false;
     }
   }
 
+  function rawWindowScrollTo(left, top) {
+    runNativeRestoreCall(() => {
+      try {
+        nativeWindowScrollTo({ left, top, behavior: 'instant' });
+      } catch {
+        nativeWindowScrollTo(left, top);
+      }
+    });
+  }
+
+  function instantSetScrollTop(el, top) {
+    if (!el) return;
+    if (Math.abs(el.scrollTop - top) <= 0.25) return;
+    try {
+      runNativeRestoreCall(() => nativeScrollTo.call(el, { top, behavior: 'instant' }));
+    } catch {
+      // fallback
+    }
+    if (Math.abs(el.scrollTop - top) > DRIFT_EPSILON) {
+      runNativeRestoreCall(() => {
+        if (nativeScrollTopDesc && nativeScrollTopDesc.set) {
+          nativeScrollTopDesc.set.call(el, top);
+        } else {
+          el.scrollTop = top;
+        }
+      });
+    }
+  }
+
+  // No 0/max clamping here: the browser clamps natively, and column-reverse scrollers use negative scrollTop
+  function scrollContainerByDrift(container, drift) {
+    if (!container || Math.abs(drift) <= DRIFT_EPSILON) return;
+    if (isRootScroller(container)) {
+      rawWindowScrollTo(window.scrollX, window.scrollY + drift);
+      state.lockedWindowY = window.scrollY;
+    } else {
+      instantSetScrollTop(container, container.scrollTop + drift);
+      state.lockedPositions.set(container, container.scrollTop);
+    }
+  }
+
+  // scrollIntoView fallback that undoes collateral scrolling of overflow:hidden ancestors and the window
+  function safeScrollIntoViewStart(el) {
+    const saved = [];
+    for (let cur = getParentAcrossShadow(el); cur; cur = getParentAcrossShadow(cur)) {
+      if (cur.nodeType === 1 && !isRootScroller(cur)) saved.push([cur, cur.scrollTop, cur.scrollLeft]);
+    }
+    const winX = window.scrollX;
+    const winY = window.scrollY;
+    try {
+      runNativeRestoreCall(() =>
+        nativeScrollIntoView.call(el, { behavior: 'instant', block: 'start', inline: 'nearest' })
+      );
+      for (const [node, top, left] of saved) {
+        if (node.scrollTop === top && node.scrollLeft === left) continue;
+        const oy = window.getComputedStyle(node).overflowY;
+        if (oy !== 'auto' && oy !== 'scroll' && oy !== 'overlay') {
+          runNativeRestoreCall(() => nativeScrollTo.call(node, { top, left, behavior: 'instant' }));
+        }
+      }
+      if (!isRootScroller(getScrollContainerFor(el)) && (window.scrollX !== winX || window.scrollY !== winY)) {
+        rawWindowScrollTo(winX, winY);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  function holdRawPositions() {
+    for (const [el, savedTop] of state.lockedPositions.entries()) {
+      if (!el.isConnected) {
+        state.lockedPositions.delete(el);
+        continue;
+      }
+      if (Math.abs(el.scrollTop - savedTop) > DRIFT_EPSILON) {
+        instantSetScrollTop(el, savedTop);
+      }
+    }
+    if (Math.abs(window.scrollY - state.lockedWindowY) > DRIFT_EPSILON) {
+      rawWindowScrollTo(window.scrollX, state.lockedWindowY);
+    }
+  }
+
   function enforceAllLockedPositions() {
     if (!state.scrollLocked || state.isInternalJump || state.isRestoring) return;
+    if (!isPageVisible()) return;
 
     const now = Date.now();
-    const userScrolling = now - state.lastUserScrollAt <= 160;
-    const primary =
-      (state.lockedContainer && state.lockedContainer.isConnected ? state.lockedContainer : null) ||
-      getPrimaryScrollContainer();
+    const userScrolling = now - state.lastUserScrollAt <= USER_SCROLL_GRACE_MS;
 
     if (userScrolling) {
+      state.recoveryLastProgressAt = 0;
+      state.recoveryLastNudgeAt = 0;
       for (const el of state.lockedPositions.keys()) {
         if (!el.isConnected) {
           state.lockedPositions.delete(el);
@@ -439,56 +821,103 @@
         }
         state.lockedPositions.set(el, el.scrollTop);
       }
-      if (primary) state.lockedPositions.set(primary, primary.scrollTop);
       state.lockedWindowY = window.scrollY;
-      captureVisibleAnchor(primary);
+      captureVisibleAnchor(state.lockedContainer);
       return;
     }
 
-    // 1. Anchor-first restoration (immune to virtual-scroll unmounting / height changes above viewport)
-    let anchor = state.lockedAnchorEl;
-    if (!anchor || !anchor.isConnected) {
-      anchor = reacquireAnchorByText();
+    // 1. Anchor-first restoration: paragraph anchor first, conversation-turn anchor as seamless fallback
+    const rec = resolveActiveAnchor();
+    if (rec) {
+      state.recoveryLastProgressAt = 0;
+      state.recoveryLastNudgeAt = 0;
+      let drift = measureAnchorDrift(rec);
+      if (Math.abs(drift) > DRIFT_EPSILON) {
+        scrollContainerByDrift(rec.container, drift);
+        drift = measureAnchorDrift(rec);
+        if (Math.abs(drift) > 6 && !isAtScrollEdge(rec.container)) {
+          // The tracked container did not move the anchor: let the browser find the real scroller, then undo collateral scrolls
+          safeScrollIntoViewStart(rec.el);
+          rec.container = getScrollContainerFor(rec.el);
+          drift = measureAnchorDrift(rec);
+          if (Math.abs(drift) > DRIFT_EPSILON) {
+            scrollContainerByDrift(rec.container, drift);
+            drift = measureAnchorDrift(rec);
+          }
+        }
+      }
+      state.lockedContainer = rec.container;
+      if (state.lockedContainer && !isRootScroller(state.lockedContainer)) {
+        state.lockedPositions.set(state.lockedContainer, state.lockedContainer.scrollTop);
+      } else {
+        state.lockedWindowY = window.scrollY;
+      }
+      // The paragraph anchor was re-rendered away and the turn anchor restored the position: re-baseline a fresh paragraph anchor
+      if (rec !== state.lockedAnchors[0] && Math.abs(drift) <= 1) {
+        captureVisibleAnchor(state.lockedContainer);
+      }
+      return;
     }
 
-    let anchorRestoredPrimary = false;
-    if (anchor && anchor.isConnected && primary && primary !== document.scrollingElement) {
-      const cRect = primary.getBoundingClientRect();
-      const aRect = anchor.getBoundingClientRect();
-      const drift = aRect.top - cRect.top - state.lockedAnchorOffset;
-      if (Math.abs(drift) > 1.5) {
-        const maxTop = Math.max(0, primary.scrollHeight - primary.clientHeight);
-        const targetTop = Math.min(maxTop, Math.max(0, primary.scrollTop + drift));
-        instantSetScrollTop(primary, targetTop);
+    // 1b. Active multi-page history recovery — ONLY when Gemini virtual-scroll actually unmounted turns
+    const promptCount = countLivePrompts();
+    if (state.lockedAnchors.length > 0 && promptCount < state.lockedPromptCount) {
+      if (now - state.lastUserScrollAt <= RECOVERY_IDLE_GRACE_MS) return;
+
+      if (!state.recoveryLastProgressAt) {
+        state.recoveryLastProgressAt = now;
+        state.recoveryLastCount = promptCount;
+      } else if (promptCount !== state.recoveryLastCount) {
+        state.recoveryLastCount = promptCount;
+        state.recoveryLastProgressAt = now;
       }
-      state.lockedPositions.set(primary, primary.scrollTop);
-      anchorRestoredPrimary = true;
+
+      // Keep nudging to top every 280ms while visible and Gemini is still loading older pages (stop after 6s without progress)
+      if (now - state.recoveryLastProgressAt <= 6000 && now - state.recoveryLastNudgeAt >= 280) {
+        state.recoveryLastNudgeAt = now;
+        const explicitScroller = getExplicitChatScroller();
+        const firstLivePrompt =
+          state.prompts.find((p) => p.el && p.el.isConnected) ||
+          { el: document.querySelector(QUERY_SELECTORS.join(', ')) };
+        const recoveryContainer =
+          explicitScroller ||
+          (firstLivePrompt && firstLivePrompt.el && getScrollContainerFor(firstLivePrompt.el)) ||
+          (state.lockedContainer && state.lockedContainer.isConnected ? state.lockedContainer : null) ||
+          getPrimaryScrollContainer();
+
+        if (recoveryContainer) {
+          if (isRootScroller(recoveryContainer)) {
+            if (window.scrollY <= 2) {
+              rawWindowScrollTo(window.scrollX, 16);
+              requestAnimationFrame(() => {
+                if (!state.scrollLocked || !isPageVisible()) return;
+                if (Date.now() - state.lastUserScrollAt <= RECOVERY_IDLE_GRACE_MS) return;
+                rawWindowScrollTo(window.scrollX, 0);
+              });
+            } else {
+              rawWindowScrollTo(window.scrollX, 0);
+            }
+          } else {
+            if (recoveryContainer.scrollTop <= 2) {
+              instantSetScrollTop(recoveryContainer, 16);
+              requestAnimationFrame(() => {
+                if (!state.scrollLocked || !isPageVisible()) return;
+                if (Date.now() - state.lastUserScrollAt <= RECOVERY_IDLE_GRACE_MS) return;
+                instantSetScrollTop(recoveryContainer, 0);
+              });
+            } else {
+              instantSetScrollTop(recoveryContainer, 0);
+            }
+          }
+        }
+      }
+      return;
     }
 
-    // 2. Secondary raw scrollTop guard for other containers (or primary if no anchor exists yet)
-    for (const [el, savedTop] of state.lockedPositions.entries()) {
-      if (!el.isConnected) {
-        state.lockedPositions.delete(el);
-        continue;
-      }
-      if (el === primary && (anchorRestoredPrimary || state.lockedAnchorText)) {
-        // If anchor was temporarily unmounted by virtual scroller, do NOT slam scrollTop to a huge stale value
-        continue;
-      }
-      if (Math.abs(el.scrollTop - savedTop) > 1) {
-        instantSetScrollTop(el, savedTop);
-      }
-    }
-
-    if (Math.abs(window.scrollY - state.lockedWindowY) > 1) {
-      state.isRestoring = true;
-      try {
-        nativeWindowScrollTo({ top: state.lockedWindowY, behavior: 'instant' });
-      } catch {
-        nativeWindowScrollTo(window.scrollX, state.lockedWindowY);
-      } finally {
-        state.isRestoring = false;
-      }
+    // 2. Anchors lost by a re-render (not virtualization) or nothing tracked: hold the last good raw offsets, then re-anchor
+    holdRawPositions();
+    if (state.lockedAnchors.length > 0) {
+      captureVisibleAnchor(state.lockedContainer);
     }
   }
 
@@ -603,19 +1032,32 @@
       { passive: true, capture: true }
     );
 
-    document.addEventListener('visibilitychange', () => {
-      if (!document.hidden && state.scrollLocked) {
-        state.lastUserScrollAt = 0;
+    const onWindowRestore = () => {
+      if (!state.scrollLocked || !isPageVisible()) return;
+      state.lastUserScrollAt = 0;
+      state.recoveryLastProgressAt = 0;
+      state.recoveryLastNudgeAt = 0;
+      enforceAllLockedPositions();
+      requestAnimationFrame(() => {
         enforceAllLockedPositions();
-        setTimeout(enforceAllLockedPositions, 80);
-      }
-    });
+        requestAnimationFrame(enforceAllLockedPositions);
+      });
+      [80, 250, 600, 1000, 1500].forEach((ms) => setTimeout(enforceAllLockedPositions, ms));
+    };
 
-    window.addEventListener('focus', () => {
-      if (state.scrollLocked) {
-        state.lastUserScrollAt = 0;
-        enforceAllLockedPositions();
-      }
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) onWindowRestore();
+    });
+    window.addEventListener('focus', onWindowRestore);
+    window.addEventListener('pageshow', onWindowRestore);
+    window.addEventListener('resize', () => {
+      if (!state.scrollLocked || !isPageVisible()) return;
+      state.lastUserScrollAt = 0;
+      state.recoveryLastProgressAt = 0;
+      enforceAllLockedPositions();
+      requestAnimationFrame(enforceAllLockedPositions);
+      setTimeout(enforceAllLockedPositions, 60);
+      setTimeout(enforceAllLockedPositions, 220);
     });
   }
 
@@ -634,13 +1076,14 @@
       !state.isRestoring &&
       !isInsidePanel(el) &&
       !isInsideSidebar(el) &&
-      Date.now() - state.lastUserScrollAt > 160;
+      !isInsideInputArea(el) &&
+      Date.now() - state.lastUserScrollAt > USER_SCROLL_GRACE_MS;
 
     const shouldBlockWindow = () =>
       state.scrollLocked &&
       !state.isInternalJump &&
       !state.isRestoring &&
-      Date.now() - state.lastUserScrollAt > 160;
+      Date.now() - state.lastUserScrollAt > USER_SCROLL_GRACE_MS;
 
     Element.prototype.scrollIntoView = function (...args) {
       if (state.scrollLocked && !state.isInternalJump && !isInsidePanel(this)) return;
@@ -715,15 +1158,13 @@
     if (!state.scrollLocked || state.isInternalJump || state.isRestoring) return;
     const rawTarget = (e.composedPath && e.composedPath()[0]) || e.target;
     const target = rawTarget === document ? document.scrollingElement : rawTarget;
-    if (!target || target.nodeType !== 1 || isInsidePanel(target) || isInsideSidebar(target)) return;
+    if (!target || target.nodeType !== 1 || isInsidePanel(target) || isInsideSidebar(target) || isInsideInputArea(target)) return;
 
     const now = Date.now();
-    if (now - state.lastUserScrollAt <= 160) {
+    if (now - state.lastUserScrollAt <= USER_SCROLL_GRACE_MS) {
       state.lockedPositions.set(target, target.scrollTop);
       state.lockedWindowY = window.scrollY;
-      if (target !== document.scrollingElement) {
-        captureVisibleAnchor(target);
-      }
+      captureVisibleAnchor(target !== document.scrollingElement ? target : undefined);
       return;
     }
 
@@ -731,19 +1172,29 @@
   }
 
   function setScrollLock(enabled, silent = false) {
-    state.scrollLocked = enabled;
-    document.documentElement.classList.toggle('gdb-scroll-locked', enabled);
-
     if (enabled) {
+      state.scrollLocked = true;
       captureAllScrollPositions();
       state.lastUserScrollAt = 0;
+      document.documentElement.classList.toggle('gdb-scroll-locked', true);
+      state.shadowRootsSeen.forEach((root) => applyLockSheetToShadowRoot(root, true));
+      refreshLockResizeObserver();
       startContinuousLockLoop();
     } else {
+      state.scrollLocked = false;
       stopContinuousLockLoop();
+      if (state.resizeObserver) state.resizeObserver.disconnect();
+      state.observedForLock = new Set();
+      document.documentElement.classList.toggle('gdb-scroll-locked', false);
+      state.shadowRootsSeen.forEach((root) => applyLockSheetToShadowRoot(root, false));
       state.lockedPositions.clear();
-      state.lockedAnchorEl = null;
+      state.lockedAnchors = [];
       state.lockedAnchorText = '';
       state.lockedContainer = null;
+      state.lockedPromptCount = 0;
+      state.recoveryLastProgressAt = 0;
+      state.recoveryLastNudgeAt = 0;
+      state.recoveryLastCount = 0;
     }
 
     updateLockUI();
@@ -935,6 +1386,7 @@
       html.gdb-scroll-locked * {
         overflow-anchor: none !important;
         scroll-behavior: auto !important;
+        scroll-snap-type: none !important;
       }
 
       #gdb-root {
@@ -1523,7 +1975,7 @@
       { className: 'gdb-header', id: 'gdb-drag-handle' },
       h(
         'div',
-        { className: 'gdb-title-wrap', title: 'Gemini 对话框导航器 v1.2.3（Alt+L 锁定 · Alt+↑↓ 切换 · Alt+F 搜索 · Alt+P 折叠）' },
+        { className: 'gdb-title-wrap', title: 'Gemini 对话框导航器 v1.2.9（Alt+L 锁定 · Alt+↑↓ 切换 · Alt+F 搜索 · Alt+P 折叠）' },
         h('span', { className: 'gdb-status-dot', title: '页面位置已锁定' }),
         h('span', { textContent: '对话导航' }),
         countBadgeEl
@@ -1809,6 +2261,11 @@
       scanTimer = setTimeout(() => {
         scanPrompts();
         applyTheme();
+        if (state.scrollLocked && Date.now() - state.lastShadowScanAt > 2000) {
+          state.lastShadowScanAt = Date.now();
+          findChatScrollContainers().forEach(ensureScrollListener);
+          refreshLockResizeObserver();
+        }
       }, 260);
     });
 
